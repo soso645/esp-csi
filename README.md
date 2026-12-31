@@ -1,4 +1,4 @@
-# Wi-Fi CSI
+# ESP-CSI
 
 Detects movement through walls using Wi-Fi CSI (Channel State Information), with
 one ESP32 and a normal router, and combines it with camera body tracking.
