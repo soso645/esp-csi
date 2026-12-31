@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Body tracker</title>
+<style>
+body{margin:0;background:#111816;color:#e8efec;font:17px system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:20px}
+h1{font-size:34px;margin:0 0 14px}
+#view{position:relative;background:#1a2421;border-radius:8px;overflow:hidden;aspect-ratio:32/9}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+video{left:25%;width:50%}
+video.off{visibility:hidden}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:16px 0}
+.row button{font:inherit;padding:12px 18px;border:0;border-radius:8px;background:#ffb84d;color:#111}
+button:disabled{opacity:.5}
+p{color:#a9b8b2;margin:6px 0;max-width:75ch}
+a{color:#ffb84d}
+#qr svg{display:block;background:#fff;border-radius:8px;width:180px;height:180px}
+</style></head><body><main>
+<h1 id="status" role="status">Press Start</h1>
+<div id="view"><video id="video" playsinline muted></video><canvas id="canvas"></canvas></div>
+<div class="row"><button id="start">Start camera</button><button id="share">Show on phone</button>
+<label><input type="checkbox" id="only"> Skeleton only</label></div>
+<div id="phone" hidden><div id="qr"></div>
+<p>Scan with your phone on the same Wi-Fi, or open <a id="link"></a>. Anyone on your Wi-Fi with this link can watch, until you turn it off.</p></div>
+<p id="cam">Camera: off</p>
+<p>Green is really tracked by the camera. Dashed orange is a guess: the Wi-Fi sensor only gives an amount of movement, so position and limbs are estimated.</p>
+<div id="controls"></div>
+</main>
+<script type="module">
+import { poll, send } from './controls.js';
+const $ = id => document.getElementById(id);
+const LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+const video = $('video'), canvas = $('canvas'), g = canvas.getContext('2d');
+const out = document.createElement('canvas'), o = out.getContext('2d');
+let running = false, people = 0, s = null, lastTime = -1, frames = 0;
+let last = null, ghost = null, tick = 0, sending = false, sent = 0, shown = null;
+
+const GUESS = { walk: 'you walked', move: "you're moving on the spot", still: "you're still" };
+function showStatus() {
+  const st = s?.state, moving = st === 'walk' || st === 'move';
+  $('status').textContent =
+    people ? (people === 1 ? 'Tracking 1 person' : `Tracking ${people} people`)
+    : ghost ? (ghost.age > 30 ? 'Guessing, but very unsure' : 'Guessing: ' + (GUESS[st] || 'no Wi-Fi reading'))
+    : moving ? (running ? 'Movement, but not on camera' : 'Wi-Fi sees movement')
+    : running ? 'Nobody in view' : 'Press Start';
+  $('status').style.color = people ? '#6fd6b0' : ghost || moving ? '#ffb84d' : '#e8efec';
+}
+
+// The picture is twice as wide as the video, leaving room either side for the
+// guess. X turns a video position (0 to 1) into a canvas position.
+const X = x => (x + 0.5) * canvas.width / 2;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// While you're visible, learn your speed, size and leg length.
+function remember(p, now) {
+  const seen = i => (p[i].visibility ?? 1) > 0.5, aspect = canvas.width / 2 / canvas.height;
+  if (!seen(11) || !seen(12)) return;
+  const mid = (a, b, k) => (p[a][k] + p[b][k]) / 2;
+  const x = mid(11, 12, 'x'), y = mid(11, 12, 'y');
+  const hips = seen(23) && seen(24), feet = hips && seen(27) && seen(28);
+  const torso = clamp(hips ? mid(23, 24, 'y') - y : Math.abs(p[11].x - p[12].x) * aspect * 1.3, 0.05, 0.4);
+  if (!last || now - last.time > 500) last = { x, y, v: 0, grow: 0, torso, legs: 1.75, time: now };
+  const dt = (now - last.time) / 1000;
+  if (dt > 0) {
+    const k = 1 - Math.exp(-dt / 0.3);           // average over about 0.3 s
+    last.v += k * ((x - last.x) / dt - last.v);
+    const smooth = last.torso + k * (torso - last.torso);
+    last.grow += k * ((smooth - last.torso) / dt / last.torso - last.grow);
+    last.torso = smooth;
+    if (feet) last.legs += k * (clamp((mid(27, 28, 'y') - mid(23, 24, 'y')) / torso, 1.3, 2.2) - last.legs);
+  }
+  Object.assign(last, { x, y, time: now });
+}
+
+function guess(now, dt) {
+  if (!last || now - last.time < 700) return;
+  if (!ghost) {
+    let v = clamp(last.v, -0.5, 0.5);
+    // Leaving past an edge means you carried on that way.
+    if (last.x < 0.2) v = Math.min(v, -0.15);
+    if (last.x > 0.8) v = Math.max(v, 0.15);
+    // The picture is mirrored, so its left is the camera's right.
+    if (s?.turn === 'left') v = Math.max(Math.abs(v), 0.2);
+    if (s?.turn === 'right') v = -Math.max(Math.abs(v), 0.2);
+    ghost = { x: last.x, v, T: Math.min(last.torso, 0.24), grow: clamp(last.grow, -0.3, 0.1), phase: 0, arm: 0, leg: 0, age: 0 };
+  }
+  ghost.age += dt;
+  if (ghost.age > 120) { ghost = last = null; return; }
+  const walking = s?.state === 'walk', moving = walking || s?.state === 'move';
+  if (walking) {                                 // only walking changes position
+    ghost.x = clamp(ghost.x + ghost.v * dt, -0.4, 1.4);
+    ghost.T = clamp(ghost.T * (1 + ghost.grow * dt), 0.09, 0.24);
+    ghost.v *= Math.exp(-dt / 5);
+    ghost.grow *= Math.exp(-dt / 1.5);
+  }
+  if (moving) ghost.phase += dt * 6;
+  const ease = Math.min(1, dt * 5);
+  ghost.leg += ((walking ? 0.5 : 0) - ghost.leg) * ease;
+  ghost.arm += ((walking ? 0.5 : moving ? 0.9 : 0) - ghost.arm) * ease;
+
+  const h = canvas.height, T = ghost.T * h, L = T * last.legs, x = X(ghost.x);
+  const top = Math.min(last.y * h, h - T - L - 4), hip = top + T;
+  const limb = (x0, y0, a, l1, b, l2) => {
+    const x1 = x0 + Math.sin(a) * l1, y1 = y0 + Math.cos(a) * l1;
+    g.moveTo(x0, y0); g.lineTo(x1, y1);
+    g.lineTo(x1 + Math.sin(b) * l2, y1 + Math.cos(b) * l2);
+  };
+  const beat = Math.sin(ghost.phase);
+  g.save();
+  g.globalAlpha = Math.max(0.25, 1 - ghost.age / 60);
+  g.strokeStyle = '#ffb84d'; g.lineCap = 'round';
+  g.lineWidth = canvas.width / 320; g.setLineDash([g.lineWidth * 2, g.lineWidth * 2]);
+  g.beginPath();
+  g.moveTo(x - T * 0.35, top); g.lineTo(x + T * 0.35, top);
+  g.moveTo(x, top); g.lineTo(x, hip);
+  g.moveTo(x - T * 0.2, hip); g.lineTo(x + T * 0.2, hip);
+  for (const side of [-1, 1]) {
+    const step = beat * ghost.leg * side;
+    // Walking swings the arms opposite the legs; on the spot they lift sideways.
+    const a = walking ? -beat * ghost.arm * side : side * ghost.arm * (1 + beat * 0.6);
+    limb(x + side * T * 0.35, top, a, T * 0.6, a + side * (0.2 + (walking ? 0 : ghost.arm)), T * 0.55);
+    limb(x + side * T * 0.2, hip, step, L * 0.51, step - Math.abs(step) * 0.5, L * 0.49);
+  }
+  g.moveTo(x + T * 0.25, top - T * 0.45); g.arc(x, top - T * 0.45, T * 0.25, 0, 7);
+  g.stroke();
+  g.restore();
+}
+
+function draw(all, links) {
+  const w = canvas.width, h = canvas.height, seen = p => (p.visibility ?? 1) > 0.5;
+  g.clearRect(0, 0, w, h);
+  const now = performance.now(), dt = Math.min(0.1, (now - tick) / 1000);
+  tick = now;
+  if (all.length) { ghost = null; remember(all[0], now); } else guess(now, dt);
+  for (const pts of all) {
+    g.lineWidth = w / 320; g.lineCap = 'round'; g.strokeStyle = '#6fd6b0';
+    for (const { start, end } of links) {
+      const a = pts[start], b = pts[end];
+      if (!seen(a) || !seen(b)) continue;
+      g.beginPath(); g.moveTo(X(a.x), a.y * h); g.lineTo(X(b.x), b.y * h); g.stroke();
+    }
+    g.fillStyle = '#ffb84d';
+    for (const p of pts) if (seen(p)) {
+      g.beginPath(); g.arc(X(p.x), p.y * h, w / 400, 0, 7); g.fill();
+    }
+  }
+}
+
+// Sends what's on screen to the phone, about 10 pictures a second.
+function toPhone() {
+  if (!s?.link || sending || performance.now() - sent < 100) return;
+  sending = true; sent = performance.now();
+  out.width = 1280; out.height = Math.round(1280 * canvas.height / canvas.width);
+  o.fillStyle = '#1a2421'; o.fillRect(0, 0, out.width, out.height);
+  o.setTransform(-1, 0, 0, 1, out.width, 0);
+  if (!$('only').checked) o.drawImage(video, out.width / 4, 0, out.width / 2, out.height);
+  o.drawImage(canvas, 0, 0, out.width, out.height);
+  o.setTransform(1, 0, 0, 1, 0, 0);
+  out.toBlob(b => fetch('frame', { method: 'POST', headers: { 'X-Tracker': '1' }, body: b })
+    .catch(() => {}).finally(() => { sending = false; }), 'image/jpeg', 0.7);
+}
+
+const loadScript = src => new Promise((ok, bad) => {
+  document.head.append(Object.assign(document.createElement('script'), { src, onload: ok, onerror: bad }));
+});
+async function showLink(link) {
+  if (link === shown) return;
+  shown = link;
+  $('phone').hidden = !link;
+  $('share').textContent = link ? 'Stop showing on phone' : 'Show on phone';
+  if (!link) return;
+  $('link').textContent = $('link').href = link;
+  try {
+    if (!window.qrcode) await loadScript('https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js');
+    const q = window.qrcode(0, 'M');
+    q.addData(link); q.make();
+    $('qr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+  } catch { $('qr').textContent = ''; }
+}
+
+$('share').onclick = async () => {
+  const r = await send('share', { on: !s?.link });
+  if (!r.ok) $('cam').textContent = "Couldn't open the phone page: " + await r.text();
+};
+$('only').onchange = e => video.classList.toggle('off', e.target.checked);
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  try {
+    $('cam').textContent = 'Camera: loading the tracking model';
+    const { PoseLandmarker, FilesetResolver } = await import(LIB + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(LIB + '/wasm');
+    const make = delegate => PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: 'VIDEO', numPoses: 2 });
+    const tracker = await make('GPU').catch(() => make('CPU'));
+    $('cam').textContent = 'Camera: allow access when asked';
+    video.srcObject = await navigator.mediaDevices.getUserMedia(
+      { video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
+    await video.play();
+    canvas.width = video.videoWidth * 2; canvas.height = video.videoHeight;
+    $('view').style.aspectRatio = `${canvas.width}/${canvas.height}`;
+    running = true;
+    setInterval(() => { $('cam').textContent = `Camera: on, ${frames} fps`; frames = 0; }, 1000);
+    const loop = () => {
+      if (video.currentTime !== lastTime) {
+        lastTime = video.currentTime;
+        const found = tracker.detectForVideo(video, performance.now()).landmarks;
+        people = found.length; frames++;
+        draw(found, PoseLandmarker.POSE_CONNECTIONS);
+        toPhone();
+        showStatus();
+      }
+      requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (e) {
+    $('cam').textContent = 'Camera: ' + (e.name === 'NotAllowedError'
+      ? 'access was blocked. Allow it for this page, then try again.' : (e.message || e));
+    $('start').disabled = false;
+  }
+};
+poll(state => { s = state; showLink(s?.link || null); showStatus(); });
+</script></body></html>

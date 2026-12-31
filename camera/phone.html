@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Body tracker</title>
+<style>
+body{margin:0;background:#111816;color:#e8efec;font:17px system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:14px}
+#view{background:#1a2421;border-radius:8px;overflow:hidden;min-height:90px}
+#view img{display:block;width:100%}
+p{color:#a9b8b2;margin:8px 0}
+</style></head><body><main>
+<div id="view"><img id="feed" alt="Live camera view" hidden></div>
+<p id="msg">Waiting for the camera. Press Start camera on the Mac.</p>
+<div id="controls"></div>
+</main><script type="module">
+import { poll } from './controls.js';
+const feed = document.getElementById('feed'), msg = document.getElementById('msg');
+let url;
+async function next() {
+  let wait = 1000;
+  try {
+    const r = await fetch('frame');
+    if (r.ok) {
+      const fresh = URL.createObjectURL(await r.blob());
+      feed.src = fresh;
+      await feed.decode();
+      if (url) URL.revokeObjectURL(url);
+      url = fresh;
+      wait = 70;
+    }
+    feed.hidden = !r.ok;
+    msg.textContent = r.ok ? 'Turn your phone sideways for a bigger picture.'
+      : 'Waiting for the camera. Press Start camera on the Mac and keep that page in front.';
+  } catch {}
+  setTimeout(next, wait);
+}
+next();
+poll(() => {});
+</script></body></html>
