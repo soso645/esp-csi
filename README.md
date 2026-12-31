@@ -1,7 +1,7 @@
-# Wi-Fi motion
+# Wi-Fi CSI
 
-Detects movement through walls with one ESP32 and a normal Wi-Fi router, and
-combines it with camera body tracking.
+Detects movement through walls using Wi-Fi CSI (Channel State Information), with
+one ESP32 and a normal router, and combines it with camera body tracking.
 
 - `wifi_motion.ino`: ESP32 firmware. It pings the router and measures how the
   replies are distorted (CSI). Moving bodies change that distortion.
